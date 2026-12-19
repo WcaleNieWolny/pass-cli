@@ -235,6 +235,12 @@ pub enum ItemCommands {
             help = "Add a passkey to a login item from a JSON file, or '-' for stdin (see PASSKEYS.md)"
         )]
         add_passkey: Option<String>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Set or replace a login's TOTP from a file holding one otpauth://totp/ URI, or '-' for stdin"
+        )]
+        set_totp: Option<String>,
     },
 }
 
@@ -460,6 +466,7 @@ pub async fn run(subcommand: ItemCommands, client: PassClient) -> Result<()> {
             fields,
             field_type,
             add_passkey,
+            set_totp,
         } => {
             // Apply default vault if both are None
             let share_query = match (&share_id, &vault_name) {
@@ -488,6 +495,7 @@ pub async fn run(subcommand: ItemCommands, client: PassClient) -> Result<()> {
                 fields,
                 field_type,
                 add_passkey,
+                set_totp,
             )
             .await
         }

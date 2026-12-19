@@ -23,7 +23,7 @@ use crate::helpers::CliPassClient as PassClient;
 use anyhow::{Context, Result, anyhow, bail};
 use pass::domain::{
     EventAction, ExtraFieldKind, ItemContent, ItemData, Passkey, UpdateFieldResult,
-    update_field_with_kind,
+    update_field_with_kind, validate_totp,
 };
 use std::io::Read;
 
@@ -44,18 +44,23 @@ fn parse_fields(fields: Vec<String>) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-/// Reads one passkey as JSON (the stored `Passkey` shape) from a file, or from stdin for "-".
-fn read_passkey(source: &str) -> Result<Passkey> {
-    let json = if source == "-" {
+/// Reads a file, or stdin for "-". The contents are secret, so errors never include them.
+fn read_input(source: &str, what: &str) -> Result<String> {
+    if source == "-" {
         let mut contents = String::new();
         std::io::stdin()
             .read_to_string(&mut contents)
-            .context("Error reading passkey from stdin")?;
-        contents
+            .with_context(|| format!("Error reading {what} from stdin"))?;
+        Ok(contents)
     } else {
         std::fs::read_to_string(source)
-            .with_context(|| format!("Error reading passkey file: {source}"))?
-    };
+            .with_context(|| format!("Error reading {what} file: {source}"))
+    }
+}
+
+/// Reads one passkey as JSON (the stored `Passkey` shape).
+fn read_passkey(source: &str) -> Result<Passkey> {
+    let json = read_input(source, "passkey")?;
     // Report only the position: serde's message can quote values, and this one holds a private key.
     serde_json::from_str(&json).map_err(|e| {
         anyhow!(
@@ -64,6 +69,18 @@ fn read_passkey(source: &str) -> Result<Passkey> {
             e.column()
         )
     })
+}
+
+/// Reads one otpauth://totp/ URI; surrounding whitespace (the trailing newline) is dropped.
+fn read_totp_uri(source: &str) -> Result<String> {
+    let uri = read_input(source, "TOTP URI")?.trim().to_string();
+    // The library error is dropped on purpose: it could quote the secret.
+    if !uri.starts_with("otpauth://totp/") || validate_totp(&uri).is_err() {
+        bail!(
+            "Invalid TOTP: expected one otpauth://totp/ URI with a valid secret (value not shown)"
+        );
+    }
+    Ok(uri)
 }
 
 fn add_passkey(content: &mut ItemData, passkey: Passkey) -> Result<()> {
@@ -76,6 +93,16 @@ fn add_passkey(content: &mut ItemData, passkey: Passkey) -> Result<()> {
     }
 }
 
+fn set_totp(content: &mut ItemData, uri: String) -> Result<()> {
+    match &mut content.content {
+        ItemContent::Login(login) => {
+            login.totp_uri = uri;
+            Ok(())
+        }
+        _ => bail!("--set-totp only works on login items"),
+    }
+}
+
 pub async fn run(
     client: PassClient,
     share_query: ShareQuery,
@@ -83,13 +110,18 @@ pub async fn run(
     fields: Vec<String>,
     field_type: ExtraFieldKind,
     add_passkey_from: Option<String>,
+    set_totp_from: Option<String>,
 ) -> Result<()> {
+    if add_passkey_from.as_deref() == Some("-") && set_totp_from.as_deref() == Some("-") {
+        bail!("Only one of --add-passkey and --set-totp can read stdin; pass the other as a file");
+    }
     let parsed_fields = parse_fields(fields)?;
     let passkey = add_passkey_from.as_deref().map(read_passkey).transpose()?;
+    let totp_uri = set_totp_from.as_deref().map(read_totp_uri).transpose()?;
 
-    if parsed_fields.is_empty() && passkey.is_none() {
+    if parsed_fields.is_empty() && passkey.is_none() && totp_uri.is_none() {
         return Err(anyhow!(
-            "No fields to update. Use --field or --add-passkey to specify what to update"
+            "No fields to update. Use --field, --add-passkey or --set-totp to specify what to update"
         ));
     }
 
@@ -129,6 +161,11 @@ pub async fn run(
     if let Some(passkey) = passkey {
         add_passkey(&mut updated_content, passkey)?;
         println!("Added passkey");
+    }
+
+    if let Some(uri) = totp_uri {
+        set_totp(&mut updated_content, uri)?;
+        println!("Set TOTP");
     }
 
     client
@@ -212,6 +249,69 @@ mod tests {
         assert_eq!("me", login.username);
         let key_ids: Vec<_> = login.passkeys.iter().map(|p| p.key_id.as_str()).collect();
         assert_eq!(vec!["old", "new"], key_ids);
+    }
+
+    const TOTP_URI: &str = "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example";
+
+    fn temp_file(contents: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file
+    }
+
+    #[test]
+    fn read_totp_uri_trims_trailing_newline() {
+        let file = temp_file(&format!("{TOTP_URI}\n"));
+        assert_eq!(
+            TOTP_URI,
+            read_totp_uri(file.path().to_str().unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn read_totp_uri_rejects_invalid_values_without_echoing_them() {
+        for value in [
+            "JBSWY3DPEHPK3PXP",
+            "otpauth://hotp/Example?secret=SECRETVALUE",
+            "https://example.com/?secret=SECRETVALUE",
+            "otpauth://totp/Example?secret=",
+            "otpauth://totp/Example?issuer=Example",
+            "",
+        ] {
+            let file = temp_file(value);
+            let err = read_totp_uri(file.path().to_str().unwrap()).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("Invalid TOTP"), "{value}");
+            assert!(value.is_empty() || !message.contains(value), "{value}");
+            assert!(!message.contains("SECRETVALUE") && !message.contains("JBSWY3DPEHPK3PXP"));
+        }
+    }
+
+    #[test]
+    fn set_totp_replaces_uri_and_keeps_passkeys() {
+        let mut data = item(ItemContent::Login(LoginItem {
+            email: "".into(),
+            username: "me".into(),
+            password: "pw".into(),
+            urls: vec![],
+            totp_uri: "otpauth://totp/Old?secret=GEZDGNBVGY3TQOJQ".into(),
+            passkeys: vec![passkey("kept")],
+            autofill_urls: vec![],
+        }));
+        set_totp(&mut data, TOTP_URI.to_string()).unwrap();
+        let ItemContent::Login(login) = data.content else {
+            panic!("Expected Login content");
+        };
+        assert_eq!(TOTP_URI, login.totp_uri);
+        assert_eq!("pw", login.password);
+        assert_eq!("kept", login.passkeys[0].key_id);
+    }
+
+    #[test]
+    fn set_totp_rejects_non_login_items() {
+        let mut data = item(ItemContent::Note(NoteItem));
+        let err = set_totp(&mut data, TOTP_URI.to_string()).unwrap_err();
+        assert!(err.to_string().contains("only works on login items"));
     }
 
     #[test]

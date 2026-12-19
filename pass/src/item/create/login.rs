@@ -19,7 +19,7 @@
 
 use super::ItemCreatedEvent;
 use super::custom::{CustomFieldPayload, into_extra_fields};
-use crate::domain::{FolderId, ItemContent, ItemId, ItemType, LoginItem, ShareId};
+use crate::domain::{FolderId, ItemContent, ItemId, ItemType, LoginItem, Passkey, ShareId};
 use crate::{PassClient, PassClientContext};
 use anyhow::{Context, Result};
 use pass_derive::sdk_export;
@@ -35,6 +35,8 @@ pub struct LoginItemCreatePayload {
     pub totp_uri: Option<String>,
     #[sdk_export(default)]
     pub extra_fields: Vec<CustomFieldPayload>,
+    #[sdk_export(default)]
+    pub passkeys: Vec<Passkey>,
 }
 
 #[sdk_export]
@@ -60,7 +62,7 @@ impl<C: PassClientContext> PassClient<C> {
                     password: payload.password.unwrap_or_default(),
                     urls: payload.urls,
                     totp_uri: payload.totp_uri.unwrap_or_default(),
-                    passkeys: vec![],
+                    passkeys: payload.passkeys,
                     autofill_urls: vec![],
                 }),
                 extra_fields,
@@ -90,6 +92,24 @@ mod tests {
     use crate::item::create::common::{CreateItemRequest, CreateItemResponse};
     use crate::item::create::custom::CustomFieldContentPayload;
     use crate::item::list::ItemRevision;
+
+    fn test_passkey() -> Passkey {
+        Passkey {
+            key_id: "key-id".to_string(),
+            content: vec![1, 2, 3],
+            domain: "example.local".to_string(),
+            rp_id: "example.local".to_string(),
+            rp_name: "Example".to_string(),
+            user_name: "user".to_string(),
+            user_display_name: "User".to_string(),
+            user_id: vec![4, 5],
+            create_time: 1_700_000_000,
+            note: "".to_string(),
+            credential_id: vec![6, 7],
+            user_handle: vec![8, 9],
+            creation_data: None,
+        }
+    }
 
     #[muon_test::test]
     async fn test_create_login(server: muon_test::Server) {
@@ -157,6 +177,7 @@ mod tests {
                             content: CustomFieldContentPayload::Totp(ITEM_TOTP.to_string()),
                         },
                     ],
+                    passkeys: vec![test_passkey()],
                 },
                 None,
             )
@@ -201,6 +222,7 @@ mod tests {
         assert_eq!(ITEM_PASSWORD, login_item.password);
         assert_eq!(1, login_item.urls.len());
         assert_eq!(ITEM_WEBSITE, login_item.urls[0]);
+        assert_eq!(vec![test_passkey()], login_item.passkeys);
 
         assert_eq!(3, parsed_item_content.extra_fields.len());
         assert_eq!("Recovery key", parsed_item_content.extra_fields[0].name);
@@ -243,6 +265,7 @@ mod tests {
                         field_name: "2FA".to_string(),
                         content: CustomFieldContentPayload::Totp("otpauth://...".to_string()),
                     }],
+                    passkeys: vec![],
                 },
                 None,
             )

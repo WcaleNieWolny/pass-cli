@@ -23,7 +23,7 @@ use crate::commands::{item::common::ShareQuery, settings_helper};
 use crate::helpers::CliPassClient as PassClient;
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use pass::domain::EventAction;
+use pass::domain::{EventAction, Passkey};
 use pass::login::LoginItemCreatePayload;
 use pass::password::{
     PassphraseConfig, PasswordGenerationArgs, RandomPasswordConfig, WordSeparator,
@@ -41,6 +41,8 @@ pub struct LoginTemplate {
     pub urls: Vec<String>,
     #[serde(default)]
     pub extra_fields: Vec<ExtraFieldTemplate>,
+    #[serde(default)]
+    pub passkeys: Vec<Passkey>,
 }
 
 impl TryFrom<LoginTemplate> for LoginItemCreatePayload {
@@ -56,6 +58,7 @@ impl TryFrom<LoginTemplate> for LoginItemCreatePayload {
             totp_uri: value.totp_uri,
             urls: value.urls,
             extra_fields,
+            passkeys: value.passkeys,
         })
     }
 }
@@ -198,6 +201,7 @@ pub async fn run(mut args: LoginArgs, client: PassClient) -> Result<()> {
         totp_uri: None,
         urls: args.url,
         extra_fields: vec![],
+        passkeys: vec![],
     };
 
     let folder_id = args
@@ -340,5 +344,35 @@ mod tests {
             &payload.extra_fields[0].content,
             CustomFieldContentPayload::Hidden(v) if v.is_empty()
         ));
+    }
+
+    #[test]
+    fn template_passkeys_are_passed_to_payload() {
+        let template: LoginTemplate = serde_json::from_str(
+            r#"{"title": "t", "passkeys": [{
+                "key_id": "k", "content": [1, 2], "domain": "example.com",
+                "rp_id": "example.com", "rp_name": "Example", "user_name": "u",
+                "user_display_name": "U", "user_id": [3], "create_time": 1700000000,
+                "note": "", "credential_id": [4, 5], "user_handle": [6],
+                "creation_data": {"os_name": "macOS", "os_version": "26.0",
+                    "device_name": "Mac", "app_version": "1.0"}
+            }]}"#,
+        )
+        .unwrap();
+        let payload = LoginItemCreatePayload::try_from(template).unwrap();
+        assert_eq!(1, payload.passkeys.len());
+        assert_eq!(vec![1, 2], payload.passkeys[0].content);
+        assert_eq!(vec![4, 5], payload.passkeys[0].credential_id);
+        assert_eq!(
+            "macOS",
+            payload.passkeys[0].creation_data.as_ref().unwrap().os_name
+        );
+    }
+
+    #[test]
+    fn template_without_passkeys_has_none() {
+        let template: LoginTemplate = serde_json::from_str(r#"{"title": "t"}"#).unwrap();
+        let payload = LoginItemCreatePayload::try_from(template).unwrap();
+        assert!(payload.passkeys.is_empty());
     }
 }

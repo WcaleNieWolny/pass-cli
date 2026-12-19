@@ -56,7 +56,14 @@ fn read_passkey(source: &str) -> Result<Passkey> {
         std::fs::read_to_string(source)
             .with_context(|| format!("Error reading passkey file: {source}"))?
     };
-    serde_json::from_str(&json).context("Error parsing passkey JSON")
+    // Report only the position: serde's message can quote values, and this one holds a private key.
+    serde_json::from_str(&json).map_err(|e| {
+        anyhow!(
+            "Error parsing passkey JSON (line {}, column {}); see PASSKEYS.md",
+            e.line(),
+            e.column()
+        )
+    })
 }
 
 fn add_passkey(content: &mut ItemData, passkey: Passkey) -> Result<()> {
@@ -176,6 +183,15 @@ mod tests {
         file.write_all(br#"{"key_id": "k"}"#).unwrap();
         let err = read_passkey(file.path().to_str().unwrap()).unwrap_err();
         assert!(format!("{err:#}").contains("Error parsing passkey JSON"));
+    }
+
+    #[test]
+    fn read_passkey_error_does_not_echo_values() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(br#"{"key_id": "k", "content": "SECRET-KEY-MATERIAL"}"#)
+            .unwrap();
+        let err = read_passkey(file.path().to_str().unwrap()).unwrap_err();
+        assert!(!format!("{err:#}").contains("SECRET-KEY-MATERIAL"));
     }
 
     #[test]

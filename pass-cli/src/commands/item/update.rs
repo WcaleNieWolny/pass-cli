@@ -20,8 +20,12 @@
 use super::common::{ItemQuery, ShareQuery};
 use crate::commands::item::agent_monitor::{ensure_reason_if_agent, send_reason_if_agent};
 use crate::helpers::CliPassClient as PassClient;
-use anyhow::{Context, Result, anyhow};
-use pass::domain::{EventAction, ExtraFieldKind, UpdateFieldResult, update_field_with_kind};
+use anyhow::{Context, Result, anyhow, bail};
+use pass::domain::{
+    EventAction, ExtraFieldKind, ItemContent, ItemData, Passkey, UpdateFieldResult,
+    update_field_with_kind,
+};
+use std::io::Read;
 
 fn parse_fields(fields: Vec<String>) -> Result<Vec<(String, String)>> {
     fields
@@ -40,18 +44,45 @@ fn parse_fields(fields: Vec<String>) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
+/// Reads one passkey as JSON (the stored `Passkey` shape) from a file, or from stdin for "-".
+fn read_passkey(source: &str) -> Result<Passkey> {
+    let json = if source == "-" {
+        let mut contents = String::new();
+        std::io::stdin()
+            .read_to_string(&mut contents)
+            .context("Error reading passkey from stdin")?;
+        contents
+    } else {
+        std::fs::read_to_string(source)
+            .with_context(|| format!("Error reading passkey file: {source}"))?
+    };
+    serde_json::from_str(&json).context("Error parsing passkey JSON")
+}
+
+fn add_passkey(content: &mut ItemData, passkey: Passkey) -> Result<()> {
+    match &mut content.content {
+        ItemContent::Login(login) => {
+            login.passkeys.push(passkey);
+            Ok(())
+        }
+        _ => bail!("--add-passkey only works on login items"),
+    }
+}
+
 pub async fn run(
     client: PassClient,
     share_query: ShareQuery,
     item_query: ItemQuery,
     fields: Vec<String>,
     field_type: ExtraFieldKind,
+    add_passkey_from: Option<String>,
 ) -> Result<()> {
     let parsed_fields = parse_fields(fields)?;
+    let passkey = add_passkey_from.as_deref().map(read_passkey).transpose()?;
 
-    if parsed_fields.is_empty() {
+    if parsed_fields.is_empty() && passkey.is_none() {
         return Err(anyhow!(
-            "No fields to update. Use --field to specify at least one field to update"
+            "No fields to update. Use --field or --add-passkey to specify what to update"
         ));
     }
 
@@ -88,6 +119,11 @@ pub async fn run(
         }
     }
 
+    if let Some(passkey) = passkey {
+        add_passkey(&mut updated_content, passkey)?;
+        println!("Added passkey");
+    }
+
     client
         .update_item(&share_id, &item_id, updated_content)
         .await
@@ -105,6 +141,69 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pass::domain::{LoginItem, NoteItem};
+    use std::io::Write;
+
+    const PASSKEY_JSON: &str = r#"{
+        "key_id": "k", "content": [1, 2], "domain": "example.com", "rp_id": "example.com",
+        "rp_name": "Example", "user_name": "u", "user_display_name": "U", "user_id": [3],
+        "create_time": 1700000000, "note": "", "credential_id": [4, 5], "user_handle": [6]
+    }"#;
+
+    fn item(content: ItemContent) -> ItemData {
+        ItemData::new("t".into(), "n".into(), "uuid".into(), content, vec![]).unwrap()
+    }
+
+    fn passkey(key_id: &str) -> Passkey {
+        let mut passkey: Passkey = serde_json::from_str(PASSKEY_JSON).unwrap();
+        passkey.key_id = key_id.to_string();
+        passkey
+    }
+
+    #[test]
+    fn read_passkey_from_file() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(PASSKEY_JSON.as_bytes()).unwrap();
+        let passkey = read_passkey(file.path().to_str().unwrap()).unwrap();
+        assert_eq!("example.com", passkey.rp_id);
+        assert_eq!(vec![4, 5], passkey.credential_id);
+        assert!(passkey.creation_data.is_none());
+    }
+
+    #[test]
+    fn read_passkey_rejects_missing_fields() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(br#"{"key_id": "k"}"#).unwrap();
+        let err = read_passkey(file.path().to_str().unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("Error parsing passkey JSON"));
+    }
+
+    #[test]
+    fn add_passkey_appends_and_keeps_existing_content() {
+        let mut data = item(ItemContent::Login(LoginItem {
+            email: "".into(),
+            username: "me".into(),
+            password: "".into(),
+            urls: vec![],
+            totp_uri: "".into(),
+            passkeys: vec![passkey("old")],
+            autofill_urls: vec![],
+        }));
+        add_passkey(&mut data, passkey("new")).unwrap();
+        let ItemContent::Login(login) = data.content else {
+            panic!("Expected Login content");
+        };
+        assert_eq!("me", login.username);
+        let key_ids: Vec<_> = login.passkeys.iter().map(|p| p.key_id.as_str()).collect();
+        assert_eq!(vec!["old", "new"], key_ids);
+    }
+
+    #[test]
+    fn add_passkey_rejects_non_login_items() {
+        let mut data = item(ItemContent::Note(NoteItem));
+        let err = add_passkey(&mut data, passkey("k")).unwrap_err();
+        assert!(err.to_string().contains("only works on login items"));
+    }
 
     #[test]
     fn parse_fields_empty() {

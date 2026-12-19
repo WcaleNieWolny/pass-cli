@@ -1,12 +1,14 @@
 # Writing passkeys (fork of protonpass/pass-cli)
 
-This fork adds two ways to store a passkey in a Proton Pass login. Upstream
-pass-cli can read passkeys (`item view --output json`) but not write them.
+This fork adds two ways to store a passkey in a Proton Pass login, and a way
+to set a login's TOTP from stdin. Upstream pass-cli can read passkeys
+(`item view --output json`) but not write them.
 
 | Command | What it does |
 |---|---|
 | `pass-cli item create login --from-template <path\|->` | The template JSON may hold a `passkeys` array. Each entry is stored on the new login. |
 | `pass-cli item update --add-passkey <path\|->` | Appends one passkey to an existing **login** (read-modify-write, everything else kept). Can be combined with `--field`. |
+| `pass-cli item update --set-totp <path\|->` | Sets or replaces the built-in TOTP (`totp_uri`) of an existing **login** (read-modify-write, passkeys and everything else kept). See [TOTP](#totp). |
 
 `-` reads the JSON from stdin. The passkey holds a private key, so pass it by
 stdin or a private file, never on the command line.
@@ -87,6 +89,23 @@ pass-cli item update --share-id <SHARE_ID> --item-id <ITEM_ID> --add-passkey - <
 Prints `Added passkey`. Without `--share-id`/`--vault-name` the default vault
 is used. Non-login items are rejected. Agent sessions still need
 `PROTON_PASS_AGENT_REASON`, as for any other write.
+
+## TOTP
+
+`--set-totp` reads one `otpauth://totp/...` URI from a file or stdin (`-`).
+Surrounding whitespace, such as the trailing newline, is dropped. The URI must
+start with `otpauth://totp/` and pass the library's TOTP check (`validate_totp`:
+parsable, non-empty secret, a code can be generated). Otherwise it fails with
+`Invalid TOTP: expected one otpauth://totp/ URI with a valid secret (value not
+shown)`; errors never include the value. It replaces any existing TOTP and
+leaves the custom TOTP fields alone.
+
+```sh
+printf '%s\n' "$uri" | pass-cli item update --share-id <SHARE_ID> --item-id <ITEM_ID> --set-totp -
+```
+
+Prints `Set TOTP`. Only one of `--add-passkey` and `--set-totp` can read stdin
+in the same call; pass the other as a file.
 
 ## Updating the fork
 
